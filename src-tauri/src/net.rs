@@ -1,7 +1,7 @@
 //! 网络层：与上游站点对话。
 //!
-//! 站点把全部 `/api/**` 调用收敛成 `POST /api/edge/request` 的信封，
-//! 我们只实现这一个入口，其余接口都是「填 path」。
+//! 站点把全部 `/api/**` 调用收敛成按域拆分的加密通道（dx150-edge-v1，
+//! 见下方 edge 一节），我们只实现这一个入口，其余接口都是「填 path」。
 //!
 //! # 代理（用户反馈「浏览器能开、HGhub 打不开」的根因就在这里）
 //!
@@ -451,20 +451,499 @@ fn edge_operation(path: &str) -> &'static str {
     }
 }
 
-/// 仅无请求体、无凭据的逻辑 GET 可以迁移网关；信封本身仍使用 POST。
-fn edge_redirect_target(
-    current: &url::Url,
-    status: u16,
-    location: &str,
-    guest_get: bool,
-) -> Result<url::Url, String> {
-    if !guest_get || !matches!(status, 301 | 302 | 303) {
-        return Err("业务接口重定向已拒绝".into());
+/* ───────────────────────── dx150-edge-v1 加密通道 ─────────────────────────
+ *
+ * 上游 2026-12-11 停用旧信封 POST /api/edge/request（503「接口已停用」），
+ * 业务接口改为按域拆分的加密通道（站点 edge-api-crypto.js 同款协议）：
+ *
+ *   scope 端点：/api/{public|dynamic|playback|user}/request
+ *   hello：POST {v:1,type:"hello",client_pub:b64url(P-256 未压缩公钥)}
+ *          → {v:1,type:"hello",kid,sid,site,server_pub,salt,server_time,expires_at}
+ *   密钥：ECDH 共享秘密 → HKDF-SHA256(salt, info="dx150-edge-v1\n{scope}\n{site}\n{kid}\n{sid}\n{req|res}")
+ *          派生两把 AES-256-GCM 密钥
+ *   call：明文 {request:{method,path,body:b64,content_type}, authorization?}
+ *          nonce = 8 字节 0 + seq(u32 BE)，AAD = "{info}\nreq\n{seq}\n{ts}"
+ *          POST {v:1,type:"call",kid,sid,seq,ts,ciphertext:b64url}
+ *          → {v:1,type:"result",kid,sid,seq,ts,ciphertext}，以 res 密钥解密
+ *          内层 {status,headers,body:b64}，body 仍是旧的 {status:1,data,msg} 结构
+ *   会话 600 秒、seq 上限 16384；过期返回 {error:"session_expired"} 需重握。
+ *   public 域不带 authorization（与站点 stripPublicIdentity 一致）。
+ */
+
+const EDGE_PROTOCOL: &str = "dx150-edge-v1";
+const EDGE_MAX_SEQ: u32 = 16384;
+
+/// scope 路由表（抄自站点首页 __cloudfrontCompat.encryptedAPIRoutes，2026-12-12）。
+/// `:id/:cid/:ep` 只匹配纯数字段，其余 `:x` 匹配任意非空段。
+const EDGE_ROUTES: &[(&str, &str, &str)] = &[
+    // dynamic
+    ("dynamic", "POST", "/api/edge/image"),
+    ("dynamic", "GET", "/api/home"),
+    ("dynamic", "POST", "/api/media/covers"),
+    ("dynamic", "GET", "/api/posts/:id"),
+    ("dynamic", "GET", "/api/posts/:id/comments"),
+    ("dynamic", "POST", "/api/posts/:id/share"),
+    ("dynamic", "GET", "/api/search"),
+    ("dynamic", "GET", "/api/site/address-poster"),
+    ("dynamic", "POST", "/api/site/click"),
+    ("dynamic", "GET", "/api/site/entries"),
+    ("dynamic", "GET", "/api/site/go-home"),
+    ("dynamic", "POST", "/api/site/home-slots"),
+    ("dynamic", "POST", "/api/stats/click"),
+    ("dynamic", "POST", "/api/stats/origin"),
+    ("dynamic", "GET", "/api/users/:id"),
+    ("dynamic", "GET", "/api/videos/:id"),
+    ("dynamic", "GET", "/api/videos/:id/comments"),
+    ("dynamic", "GET", "/api/videos/:id/comments/:cid/replies"),
+    ("dynamic", "GET", "/api/videos/:id/next"),
+    ("dynamic", "POST", "/api/videos/:id/play"),
+    ("dynamic", "POST", "/api/videos/:id/episode-stats"),
+    ("dynamic", "POST", "/api/videos/:id/visit"),
+    ("dynamic", "POST", "/api/videos/recommend"),
+    ("dynamic", "POST", "/api/videos/recommend/ref/:ref"),
+    ("dynamic", "GET", "/api/whoami"),
+    // playback
+    ("playback", "POST", "/api/media/playback/previews"),
+    ("playback", "POST", "/api/media/prerolls/:id/playback"),
+    ("playback", "POST", "/api/posts/:id/playback"),
+    ("playback", "POST", "/api/videos/:id/episodes/:ep/playback"),
+    ("playback", "GET", "/api/videos/:id/play"),
+    ("playback", "POST", "/api/videos/:id/playback"),
+    // public
+    ("public", "GET", "/api/feed/post/today"),
+    ("public", "GET", "/api/feed/recommend"),
+    ("public", "GET", "/api/feed/today"),
+    ("public", "GET", "/api/home/latest"),
+    ("public", "GET", "/api/home/recommends"),
+    ("public", "GET", "/api/posts"),
+    ("public", "GET", "/api/posts/:id/adjacent"),
+    ("public", "GET", "/api/posts/:id/related"),
+    ("public", "GET", "/api/posts/category/:route"),
+    ("public", "GET", "/api/posts/tag/:tag"),
+    ("public", "GET", "/api/posts/user/:id"),
+    ("public", "GET", "/api/ranks/:type"),
+    ("public", "GET", "/api/search/hot"),
+    ("public", "GET", "/api/search/suggest"),
+    ("public", "GET", "/api/search/tags/hot"),
+    ("public", "GET", "/api/site/categories/post"),
+    ("public", "GET", "/api/site/categories/video"),
+    ("public", "GET", "/api/site/config"),
+    ("public", "GET", "/api/site/links"),
+    ("public", "GET", "/api/site/menus"),
+    ("public", "GET", "/api/site/meta"),
+    ("public", "GET", "/api/site/pages"),
+    ("public", "GET", "/api/site/pages/:slug"),
+    ("public", "GET", "/api/site/sorts/video"),
+    ("public", "GET", "/api/site/transit"),
+    ("public", "GET", "/api/site/watermark"),
+    ("public", "GET", "/api/tags"),
+    ("public", "GET", "/api/topics"),
+    ("public", "GET", "/api/topics/:slug"),
+    ("public", "GET", "/api/users/:id/stats"),
+    ("public", "GET", "/api/videos"),
+    ("public", "GET", "/api/videos/:id/related"),
+    ("public", "GET", "/api/videos/category/:route"),
+    ("public", "GET", "/api/videos/long"),
+    ("public", "GET", "/api/videos/report-reasons"),
+    ("public", "GET", "/api/videos/sort/:route"),
+    ("public", "GET", "/api/videos/tag/:tag"),
+    ("public", "GET", "/api/videos/user/:id"),
+    // user
+    ("user", "POST", "/api/account/loginByPassword"),
+    ("user", "POST", "/api/account/logout"),
+    ("user", "GET", "/api/account/me"),
+    ("user", "POST", "/api/account/password"),
+    ("user", "PATCH", "/api/account/profile"),
+    ("user", "POST", "/api/account/registerByPassword"),
+    ("user", "POST", "/api/ai-wish"),
+    ("user", "DELETE", "/api/posts/:id/collect"),
+    ("user", "POST", "/api/posts/:id/collect"),
+    ("user", "POST", "/api/posts/:id/comments"),
+    ("user", "POST", "/api/posts/:id/comments/:cid/guest-like"),
+    ("user", "DELETE", "/api/posts/:id/comments/:cid/like"),
+    ("user", "POST", "/api/posts/:id/comments/:cid/like"),
+    ("user", "GET", "/api/posts/:id/comments/liked"),
+    ("user", "POST", "/api/posts/:id/guest-comments"),
+    ("user", "POST", "/api/posts/:id/guest-like"),
+    ("user", "GET", "/api/posts/:id/guest-liked"),
+    ("user", "DELETE", "/api/posts/:id/like"),
+    ("user", "POST", "/api/posts/:id/like"),
+    ("user", "POST", "/api/posts/:id/visit"),
+    ("user", "DELETE", "/api/users/:id/follow"),
+    ("user", "POST", "/api/users/:id/follow"),
+    ("user", "GET", "/api/users/me/collects"),
+    ("user", "POST", "/api/users/me/collects/delete"),
+    ("user", "GET", "/api/users/me/comments"),
+    ("user", "GET", "/api/users/me/follows"),
+    ("user", "GET", "/api/users/me/history"),
+    ("user", "POST", "/api/users/me/history"),
+    ("user", "POST", "/api/users/me/history/delete"),
+    ("user", "POST", "/api/users/me/history/sync"),
+    ("user", "GET", "/api/users/me/likes"),
+    ("user", "POST", "/api/users/me/likes/delete"),
+    ("user", "POST", "/api/users/me/likes/sync"),
+    ("user", "GET", "/api/users/me/messages"),
+    ("user", "DELETE", "/api/users/me/messages/:id"),
+    ("user", "POST", "/api/users/me/messages/:id/read"),
+    ("user", "POST", "/api/users/me/messages/batch-delete"),
+    ("user", "POST", "/api/users/me/messages/read-all"),
+    ("user", "GET", "/api/users/me/messages/unread-count"),
+    ("user", "DELETE", "/api/videos/:id/collect"),
+    ("user", "POST", "/api/videos/:id/collect"),
+    ("user", "POST", "/api/videos/:id/comments"),
+    ("user", "POST", "/api/videos/:id/comments/:cid/guest-like"),
+    ("user", "DELETE", "/api/videos/:id/comments/:cid/like"),
+    ("user", "POST", "/api/videos/:id/comments/:cid/like"),
+    ("user", "GET", "/api/videos/:id/comments/liked"),
+    ("user", "GET", "/api/videos/:id/comments/state"),
+    ("user", "POST", "/api/videos/:id/feedback"),
+    ("user", "POST", "/api/videos/:id/guest-comments"),
+    ("user", "POST", "/api/videos/:id/guest-like"),
+    ("user", "GET", "/api/videos/:id/guest-liked"),
+    ("user", "GET", "/api/videos/:id/interaction-state"),
+    ("user", "DELETE", "/api/videos/:id/like"),
+    ("user", "POST", "/api/videos/:id/like"),
+    ("user", "GET", "/api/videos/:id/rating"),
+    ("user", "POST", "/api/videos/:id/rating"),
+    ("user", "POST", "/api/videos/:id/report"),
+    ("user", "GET", "/api/videos/following"),
+];
+
+fn edge_scope(method: &str, path: &str) -> &'static str {
+    let (pathname, query) = match path.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (path, ""),
+    };
+    let method = if method.eq_ignore_ascii_case("HEAD") {
+        "GET"
+    } else {
+        method
+    };
+    let segments: Vec<&str> = pathname.split('/').collect();
+    // 与站点一致：静态段多的路由优先（dynamic 段少者先匹配）
+    let mut best: Option<(&'static str, usize)> = None;
+    for (scope, m, pattern) in EDGE_ROUTES {
+        if !m.eq_ignore_ascii_case(method) {
+            continue;
+        }
+        let pat: Vec<&str> = pattern.split('/').collect();
+        if pat.len() != segments.len() {
+            continue;
+        }
+        let mut dynamic = 0usize;
+        let mut ok = true;
+        for (p, s) in pat.iter().zip(segments.iter()) {
+            if let Some(name) = p.strip_prefix(':') {
+                dynamic += 1;
+                let valid = if matches!(name, "id" | "cid" | "ep") {
+                    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+                } else {
+                    !s.is_empty()
+                };
+                if !valid {
+                    ok = false;
+                    break;
+                }
+            } else if p != s {
+                ok = false;
+                break;
+            }
+        }
+        if ok && best.is_none_or(|(_, d)| dynamic < d) {
+            best = Some((scope, dynamic));
+        }
     }
-    network_policy::redirect_target(current, location)
+    let scope = best.map(|(s, _)| s).unwrap_or("dynamic");
+    // public 列表带随机排序时站点改走 dynamic（结果不可缓存）
+    if scope == "public"
+        && query.split('&').any(|kv| {
+            kv.strip_prefix("sort=")
+                .is_some_and(|v| v.eq_ignore_ascii_case("random") || v.eq_ignore_ascii_case("rand"))
+        })
+    {
+        return "dynamic";
+    }
+    scope
 }
 
-/// 业务请求：走边缘信封。
+struct EdgeSession {
+    info: String,
+    kid: String,
+    sid: String,
+    req_key: [u8; 32],
+    res_key: [u8; 32],
+    clock_offset: i64,
+    expires_at: i64,
+    sequence: std::sync::atomic::AtomicU32,
+}
+
+static EDGE_SESSIONS: Lazy<Mutex<HashMap<String, Arc<EdgeSession>>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn b64url_encode(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn b64url_decode(text: &str) -> Result<Vec<u8>, String> {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(text)
+        .map_err(|_| "加密响应编码无效".to_string())
+}
+
+/// 向 scope 端点 POST JSON（不跟随重定向；线路重定向视为该线路不可用）。
+async fn edge_post(origin: &str, scope: &str, body: &Value) -> Result<(u16, String), String> {
+    let url = format!("{origin}/api/{scope}/request");
+    let (target, client) = client_for(&url).await?;
+    let resp = client
+        .post(target)
+        .header("Accept", "application/json")
+        .header("Referer", format!("{origin}/"))
+        .json(body)
+        .send()
+        .await
+        .map_err(|e| err_text(&e))?;
+    let status = resp.status().as_u16();
+    let text = resp.text().await.map_err(|e| err_text(&e))?;
+    Ok((status, text))
+}
+
+async fn edge_open_session(origin: &str, scope: &str) -> Result<Arc<EdgeSession>, String> {
+    use p256::elliptic_curve::sec1::ToEncodedPoint;
+    // 临时 P-256 密钥对（标量由系统随机源填充，非法标量概率可忽略，仍循环重试）
+    let secret = loop {
+        let mut raw = [0u8; 32];
+        getrandom::fill(&mut raw).map_err(|_| "系统随机源不可用".to_string())?;
+        if let Ok(k) = p256::SecretKey::from_slice(&raw) {
+            break k;
+        }
+    };
+    let client_pub = secret.public_key().to_encoded_point(false);
+    let (status, text) = edge_post(
+        origin,
+        scope,
+        &json!({ "v": 1, "type": "hello", "client_pub": b64url_encode(client_pub.as_bytes()) }),
+    )
+    .await?;
+    if status != 200 {
+        return Err(format!(
+            "HTTP {status}: {}",
+            text.chars().take(160).collect::<String>()
+        ));
+    }
+    let hello: Value = serde_json::from_str(&text)
+        .map_err(|e| format!("加密握手响应无效: {e}"))?;
+    let field = |name: &str| -> Result<&str, String> {
+        hello
+            .get(name)
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "加密握手响应无效".to_string())
+    };
+    if hello.get("v").and_then(|v| v.as_i64()) != Some(1)
+        || hello.get("type").and_then(|v| v.as_str()) != Some("hello")
+    {
+        return Err("加密握手响应无效".into());
+    }
+    let kid = field("kid")?.to_string();
+    let sid = field("sid")?.to_string();
+    let site = field("site")?.to_string();
+    let server_time = hello
+        .get("server_time")
+        .and_then(|v| v.as_i64())
+        .ok_or("加密握手响应无效")?;
+    let expires_at = hello
+        .get("expires_at")
+        .and_then(|v| v.as_i64())
+        .ok_or("加密握手响应无效")?;
+    if expires_at <= server_time || expires_at - server_time > 600 {
+        return Err("加密握手响应无效".into());
+    }
+    let server_pub = p256::PublicKey::from_sec1_bytes(&b64url_decode(field("server_pub")?)?)
+        .map_err(|_| "加密握手响应无效".to_string())?;
+    let salt = b64url_decode(field("salt")?)?;
+    if salt.len() != 32 {
+        return Err("加密握手响应无效".into());
+    }
+    let shared = p256::ecdh::diffie_hellman(secret.to_nonzero_scalar(), server_pub.as_affine());
+    let info = format!("{EDGE_PROTOCOL}\n{scope}\n{site}\n{kid}\n{sid}");
+    let derive = |direction: &str| -> Result<[u8; 32], String> {
+        let hkdf = hkdf::Hkdf::<sha2::Sha256>::new(
+            Some(&salt),
+            shared.raw_secret_bytes().as_slice(),
+        );
+        let mut key = [0u8; 32];
+        hkdf.expand(format!("{info}\n{direction}").as_bytes(), &mut key)
+            .map_err(|_| "密钥派生失败".to_string())?;
+        Ok(key)
+    };
+    let local = unix_now();
+    Ok(Arc::new(EdgeSession {
+        req_key: derive("req")?,
+        res_key: derive("res")?,
+        info,
+        kid,
+        sid,
+        clock_offset: server_time - local,
+        expires_at: local + (expires_at - server_time),
+        sequence: std::sync::atomic::AtomicU32::new(0),
+    }))
+}
+
+async fn edge_session(origin: &str, scope: &str) -> Result<Arc<EdgeSession>, String> {
+    let key = format!("{origin}|{scope}");
+    {
+        let cache = EDGE_SESSIONS.lock().map_err(|_| "会话锁失败")?;
+        if let Some(s) = cache.get(&key) {
+            if s.expires_at > unix_now() + 5
+                && s.sequence.load(std::sync::atomic::Ordering::Relaxed) < EDGE_MAX_SEQ
+            {
+                return Ok(s.clone());
+            }
+        }
+    }
+    let session = edge_open_session(origin, scope).await?;
+    let mut cache = EDGE_SESSIONS.lock().map_err(|_| "会话锁失败")?;
+    if cache.len() >= 64 {
+        cache.clear();
+    }
+    cache.insert(key, session.clone());
+    Ok(session)
+}
+
+fn edge_evict_session(origin: &str, scope: &str, sid: &str) {
+    if let Ok(mut cache) = EDGE_SESSIONS.lock() {
+        let key = format!("{origin}|{scope}");
+        if cache.get(&key).is_some_and(|s| s.sid == sid) {
+            cache.remove(&key);
+        }
+    }
+}
+
+/// 一次加密调用：返回内层 (HTTP 状态, body 字节)。
+async fn edge_call_once(
+    origin: &str,
+    scope: &str,
+    packet: &Value,
+    token: Option<&str>,
+) -> Result<(u16, Vec<u8>), String> {
+    use aes_gcm::aead::{Aead, Payload};
+    use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
+    // session_expired 时重握一次
+    for round in 0..2 {
+        let session = edge_session(origin, scope).await?;
+        let seq = session
+            .sequence
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        if seq > EDGE_MAX_SEQ {
+            edge_evict_session(origin, scope, &session.sid);
+            if round == 0 {
+                continue;
+            }
+            return Err("加密会话已到期".into());
+        }
+        let ts = unix_now() + session.clock_offset;
+        let mut nonce = [0u8; 12];
+        nonce[8..].copy_from_slice(&seq.to_be_bytes());
+        let mut wrap = json!({ "request": packet });
+        if scope != "public" {
+            if let Some(t) = token.filter(|t| !t.is_empty()) {
+                wrap["authorization"] = json!(format!("Bearer {t}"));
+            }
+        }
+        let plaintext = serde_json::to_vec(&wrap).map_err(|e| e.to_string())?;
+        let cipher = Aes256Gcm::new_from_slice(&session.req_key)
+            .map_err(|_| "密钥无效".to_string())?;
+        let aad = format!("{}\nreq\n{seq}\n{ts}", session.info);
+        let ciphertext = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: &plaintext,
+                    aad: aad.as_bytes(),
+                },
+            )
+            .map_err(|_| "请求加密失败".to_string())?;
+        let (status, text) = edge_post(
+            origin,
+            scope,
+            &json!({
+                "v": 1, "type": "call", "kid": session.kid, "sid": session.sid,
+                "seq": seq, "ts": ts, "ciphertext": b64url_encode(&ciphertext),
+            }),
+        )
+        .await?;
+        if status != 200 {
+            let failure: Option<Value> = serde_json::from_str(&text).ok();
+            if failure
+                .as_ref()
+                .and_then(|v| v.get("error"))
+                .and_then(|v| v.as_str())
+                == Some("session_expired")
+                && round == 0
+            {
+                edge_evict_session(origin, scope, &session.sid);
+                continue;
+            }
+            return Err(format!(
+                "HTTP {status}: {}",
+                text.chars().take(160).collect::<String>()
+            ));
+        }
+        let result: Value = serde_json::from_str(&text)
+            .map_err(|e| format!("加密接口响应无效: {e}"))?;
+        if result.get("v").and_then(|v| v.as_i64()) != Some(1)
+            || result.get("type").and_then(|v| v.as_str()) != Some("result")
+            || result.get("sid").and_then(|v| v.as_str()) != Some(session.sid.as_str())
+            || result.get("kid").and_then(|v| v.as_str()) != Some(session.kid.as_str())
+            || result.get("seq").and_then(|v| v.as_u64()) != Some(seq as u64)
+            || result.get("ts").and_then(|v| v.as_i64()) != Some(ts)
+        {
+            return Err("加密接口响应不匹配".into());
+        }
+        let encrypted = b64url_decode(
+            result
+                .get("ciphertext")
+                .and_then(|v| v.as_str())
+                .ok_or("加密接口响应无效")?,
+        )?;
+        let cipher = Aes256Gcm::new_from_slice(&session.res_key)
+            .map_err(|_| "密钥无效".to_string())?;
+        let aad = format!("{}\nres\n{seq}\n{ts}", session.info);
+        let plain = cipher
+            .decrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: &encrypted,
+                    aad: aad.as_bytes(),
+                },
+            )
+            .map_err(|_| "响应解密失败".to_string())?;
+        let inner: Value =
+            serde_json::from_slice(&plain).map_err(|_| "加密接口响应格式无效".to_string())?;
+        let inner_status = inner
+            .get("status")
+            .and_then(|v| v.as_u64())
+            .filter(|s| (200..=599).contains(s))
+            .ok_or("加密接口响应格式无效")? as u16;
+        let body = match inner.get("body").and_then(|v| v.as_str()) {
+            Some(text) if !text.is_empty() => B64
+                .decode(text)
+                .map_err(|_| "加密接口响应格式无效".to_string())?,
+            _ => Vec::new(),
+        };
+        return Ok((inner_status, body));
+    }
+    Err("加密会话已到期".into())
+}
+
+/// 业务请求：走 dx150-edge-v1 加密通道（旧 /api/edge/request 已停用）。
 pub async fn edge(
     origin: &str,
     method: &str,
@@ -490,15 +969,13 @@ pub async fn edge(
         ),
         None => (String::new(), ""),
     };
-    let envelope = json!({
+    let packet = json!({
         "method": method,
         "path": path,
         "body": encoded,
         "content_type": ctype,
     });
-
-    let url = format!("{cur}/api/edge/request");
-    let referer = format!("{cur}/");
+    let scope = edge_scope(method, path);
     let token = token.map(|s| s.to_string());
 
     static NEXT_EDGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -510,84 +987,43 @@ pub async fn edge(
         .to_string();
     let operation = edge_operation(path);
     let mut attempt = 0;
-    let guest_get = method.eq_ignore_ascii_case("GET") && body.is_none() && token.is_none();
     // 取播放地址的 POST 没有副作用，和 GET 一样允许重试
     let can_retry = (method.eq_ignore_ascii_case("GET") && body.is_none())
         || (method.eq_ignore_ascii_case("POST") && operation == "play");
     let value = with_retry(can_retry, || {
         attempt += 1;
         let attempt = attempt;
-        let envelope = envelope.clone();
+        let packet = packet.clone();
         let token = token.clone();
-        let url = url.clone();
-        let referer = referer.clone();
+        let cur = cur.clone();
         let line_host = line_host.clone();
         async move {
             let started = Instant::now();
-            crate::playback_log::record("api.begin", json!({"request": request, "attempt": attempt, "operation": operation, "method": method, "line_host": line_host}));
-            let mut status_code = None;
-            let mut headers_ms = None;
-            let mut target_host = line_host.clone();
-            let mut response_kind = "unknown";
-            let mut gateway = "other";
+            crate::playback_log::record("api.begin", json!({"request": request, "attempt": attempt, "operation": operation, "method": method, "line_host": line_host, "scope": scope}));
             let result = async {
-                let mut next = network_policy::parse_target(&url)?;
-                for hop in 0..=5 {
-                    let (target, client) = client_for(next.as_str()).await?;
-                    target_host = target.host_str().unwrap_or("").to_string();
-                    let mut req = client
-                        .post(target.clone())
-                        .header("Accept", "application/json")
-                        .header("Referer", &referer)
-                        .json(&envelope);
-                    if let Some(t) = token.as_deref() {
-                        if !t.is_empty() {
-                            req = req.header("Authorization", format!("Bearer {t}"));
-                        }
-                    }
-                    let resp = req.send().await.map_err(|e| err_text(&e))?;
-                    let status = resp.status();
-                    status_code = Some(status.as_u16());
-                    headers_ms = Some(started.elapsed().as_millis() as u64);
-                    let ctype = resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
-                    response_kind = if ctype.contains("json") { "json" } else if ctype.contains("html") { "html" } else { "other" };
-                    gateway = if resp.headers().contains_key("x-amz-cf-id") { "cloudfront" } else if resp.headers().contains_key("cf-ray") { "cloudflare" } else { "other" };
-                    // 逐跳重建并检查客户端；不自动把信封 POST 改成无信封 GET。
-                    if status.is_redirection() {
-                        if hop == 5 {
-                            return Err("重定向次数超过限制".into());
-                        }
-                        let location = resp
-                            .headers()
-                            .get(reqwest::header::LOCATION)
-                            .and_then(|h| h.to_str().ok())
-                            .ok_or("重定向缺少有效 Location")?;
-                        next = edge_redirect_target(&target, status.as_u16(), location, guest_get)?;
-                        continue;
-                    }
-                    let text = resp.text().await.map_err(|e| err_text(&e))?;
-                    if status.as_u16() == 401 || status.as_u16() == 403 {
-                        return Err("401".to_string());
-                    }
-                    if !status.is_success() {
-                        return Err(format!(
-                            "HTTP {status}: {}",
-                            text.chars().take(160).collect::<String>()
-                        ));
-                    }
-                    if text.trim().is_empty() {
-                        return Ok(Value::Null);
-                    }
-                    return serde_json::from_str::<Value>(&text)
-                        .map_err(|e| format!("{e}: {}", text.chars().take(160).collect::<String>()));
+                let (status, bytes) =
+                    edge_call_once(&cur, scope, &packet, token.as_deref()).await?;
+                if status == 401 || status == 403 {
+                    return Err("401".to_string());
                 }
-                Err("重定向次数超过限制".into())
-            }.await;
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                if !(200..300).contains(&status) {
+                    return Err(format!(
+                        "HTTP {status}: {}",
+                        text.chars().take(160).collect::<String>()
+                    ));
+                }
+                if text.trim().is_empty() {
+                    return Ok(Value::Null);
+                }
+                serde_json::from_str::<Value>(&text)
+                    .map_err(|e| format!("{e}: {}", text.chars().take(160).collect::<String>()))
+            }
+            .await;
             crate::playback_log::record("api.end", json!({
                 "request": request, "attempt": attempt, "operation": operation, "method": method,
-                "line_host": line_host, "target_host": target_host, "status": status_code,
-                "headers_ms": headers_ms, "elapsed_ms": started.elapsed().as_millis() as u64,
-                "response_kind": response_kind, "gateway": gateway,
+                "line_host": line_host, "scope": scope,
+                "elapsed_ms": started.elapsed().as_millis() as u64,
                 "business_status": result.as_ref().ok().and_then(|v: &Value| v.get("status")).and_then(Value::as_i64),
                 "error_kind": result.as_ref().err().map(|e: &String| crate::playback_log::error_kind(e)),
                 "retryable": can_retry && result.as_ref().err().is_some_and(|e| retryable_error(e)),
@@ -766,28 +1202,26 @@ mod tests {
     }
 
     #[test]
-    fn edge_redirects_only_replay_anonymous_reads() {
-        let current = url::Url::parse("https://huangguoai.ai/api/edge/request").unwrap();
-        assert_eq!(
-            edge_redirect_target(
-                &current,
-                301,
-                "https://huangguoai.com/api/edge/request",
-                true
-            )
-            .unwrap()
-            .host_str(),
-            Some("huangguoai.com")
-        );
-        assert!(edge_redirect_target(&current, 302, "/next", true).is_ok());
-        for status in [301, 302, 303, 307, 308] {
-            assert!(edge_redirect_target(&current, status, "/next", false).is_err());
+    fn edge_scope_routing_matches_site_table() {
+        for (method, path, expected) in [
+            ("GET", "/api/videos?page=1&size=10", "public"),
+            ("GET", "/api/videos/category/1?page=1", "public"),
+            ("GET", "/api/posts?page=1", "public"),
+            ("GET", "/api/ranks/hot", "public"),
+            ("GET", "/api/videos?sort=random", "dynamic"),
+            ("GET", "/api/videos/12", "dynamic"),
+            ("GET", "/api/search?q=x", "dynamic"),
+            ("GET", "/api/posts/9/comments?page=1", "dynamic"),
+            ("POST", "/api/videos/12/episodes/1/playback", "playback"),
+            ("GET", "/api/videos/12/play?ep=1", "playback"),
+            ("POST", "/api/account/loginByPassword", "user"),
+            ("GET", "/api/account/me", "user"),
+            ("POST", "/api/videos/12/collect", "user"),
+            ("DELETE", "/api/videos/12/like?ep=1", "user"),
+            ("POST", "/api/users/7/follow", "user"),
+        ] {
+            assert_eq!(edge_scope(method, path), expected, "{method} {path}");
         }
-        for status in [307, 308] {
-            assert!(edge_redirect_target(&current, status, "/next", true).is_err());
-        }
-        assert!(edge_redirect_target(&current, 301, "http://example.com/", true).is_err());
-        assert!(edge_redirect_target(&current, 301, "https://127.0.0.1/", true).is_err());
     }
 
     #[test]
