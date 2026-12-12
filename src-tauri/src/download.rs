@@ -259,9 +259,9 @@ pub async fn download_video(app: AppHandle, url: String, title: String) -> Resul
             done += 1;
             let _ = app.emit("download-progress", Progress { done, total, bytes: written });
         }
+        // 预取全部解密 Key（通常只有一把），并发拉分片时不再串行等 Key。
         for seg in &pl.segments {
-            let (_, raw) = fetch_bytes(&seg.url).await?;
-            let data = if let Some((key_url, iv)) = &seg.key {
+            if let Some((key_url, _)) = &seg.key {
                 if !key_cache.contains_key(key_url) {
                     let (_, k) = fetch_bytes(key_url).await?;
                     if k.len() != 16 {
@@ -269,20 +269,41 @@ pub async fn download_video(app: AppHandle, url: String, title: String) -> Resul
                     }
                     key_cache.insert(key_url.clone(), k);
                 }
-                let key = key_cache.get(key_url).unwrap();
-                let iv = iv.unwrap_or_else(|| {
-                    let mut v = [0u8; 16];
-                    v[8..].copy_from_slice(&seg.seq.to_be_bytes());
-                    v
-                });
-                aes_cbc_decrypt_key(&raw, key, &iv).ok_or("分片解密失败")?
-            } else {
-                raw
-            };
-            file.write_all(&data).map_err(|e| e.to_string())?;
-            written += data.len() as u64;
-            done += 1;
-            let _ = app.emit("download-progress", Progress { done, total, bytes: written });
+            }
+        }
+        // 多分片并发拉取（16 路），按序写入：单连接速度被 CDN 限速时并发能叠满带宽。
+        // 每批 spawn 后按序 await + 落盘，内存占用以一批分片为限；解密 IV 仍按各段 seq。
+        const CONCURRENCY: usize = 16;
+        for chunk in pl.segments.chunks(CONCURRENCY) {
+            let mut handles = Vec::with_capacity(chunk.len());
+            for seg in chunk {
+                let url = seg.url.clone();
+                let key = seg
+                    .key
+                    .as_ref()
+                    .map(|(key_url, iv)| (key_cache.get(key_url).cloned().unwrap_or_default(), *iv, seg.seq));
+                handles.push(tokio::spawn(async move {
+                    let (_, raw) = fetch_bytes(&url).await?;
+                    match key {
+                        Some((key, iv, seq)) => {
+                            let iv = iv.unwrap_or_else(|| {
+                                let mut v = [0u8; 16];
+                                v[8..].copy_from_slice(&seq.to_be_bytes());
+                                v
+                            });
+                            aes_cbc_decrypt_key(&raw, &key, &iv).ok_or_else(|| "分片解密失败".to_string())
+                        }
+                        None => Ok(raw),
+                    }
+                }));
+            }
+            for handle in handles {
+                let data = handle.await.map_err(|e| format!("下载任务异常：{e}"))??;
+                file.write_all(&data).map_err(|e| e.to_string())?;
+                written += data.len() as u64;
+                done += 1;
+                let _ = app.emit("download-progress", Progress { done, total, bytes: written });
+            }
         }
         file.flush().map_err(|e| e.to_string())?;
         Ok(())

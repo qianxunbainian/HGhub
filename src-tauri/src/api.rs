@@ -471,7 +471,32 @@ pub async fn api_posts(state: State<'_, Api>, page: u32, size: u32) -> Result<Va
 
 #[tauri::command]
 pub async fn api_post(state: State<'_, Api>, id: i64) -> Result<Value, String> {
-    state.get(&format!("/api/posts/{id}")).await
+    let mut post = state.get(&format!("/api/posts/{id}")).await?;
+    // 新协议下详情的 video_url 恒为空串，视频地址要走 playback 接口
+    // （POST /api/posts/:id/playback → data.videos[0].url，2026-12-12 实测）。
+    let has_url = post
+        .get("video_url")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.is_empty());
+    if !has_url {
+        if let Ok(pb) = state
+            .post(&format!("/api/posts/{id}/playback"), Some(json!({})))
+            .await
+        {
+            let url = pb
+                .get("videos")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.get("url"))
+                .and_then(|u| u.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if let (Some(url), Some(obj)) = (url, post.as_object_mut()) {
+                obj.insert("video_url".into(), json!(url));
+            }
+        }
+    }
+    Ok(post)
 }
 
 /* ───────────────────────── 详情 / 播放 ───────────────────────── */

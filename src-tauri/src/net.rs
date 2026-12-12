@@ -1008,6 +1008,17 @@ pub async fn edge(
                 }
                 let text = String::from_utf8_lossy(&bytes).into_owned();
                 if !(200..300).contains(&status) {
+                    // 业务错误（如 410「内容已下线」）直接透传 msg，
+                    // 别包装成 HTTP 错误误导前端去自动检测线路。
+                    if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                        if let Some(msg) = v
+                            .get("msg")
+                            .and_then(|m| m.as_str())
+                            .filter(|s| !s.is_empty())
+                        {
+                            return Err(msg.to_string());
+                        }
+                    }
                     return Err(format!(
                         "HTTP {status}: {}",
                         text.chars().take(160).collect::<String>()

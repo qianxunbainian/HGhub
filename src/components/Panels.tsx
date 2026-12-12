@@ -4,28 +4,80 @@ import { handleArticleClick, sanitizeHtml } from "../html";
 import type { Comment, CommentPage, Episode } from "../types";
 import { useStore } from "../store";
 import { Avatar, Empty } from "./ui";
-import { IClose, IHeart, ISendF } from "../icons";
+import { ICheck, IClose, IDownload, IHeart, ISendF } from "../icons";
 
 /* ================= 选集 ================= */
-export function EpisodesPanel({ videoId, episodes, current, onPick, onClose, bare = false }: {
-  videoId: number; episodes: Episode[]; current: number; onPick: (ep: number) => void; onClose: () => void;
+export function EpisodesPanel({ videoId, title = "", episodes, current, onPick, onClose, bare = false }: {
+  videoId: number; title?: string; episodes: Episode[]; current: number; onPick: (ep: number) => void; onClose: () => void;
   /** 嵌在双栏抽屉里时，隐藏自带的标题栏与底注 */
   bare?: boolean;
 }) {
+  const { toast } = useStore();
   const [asc, setAsc] = useState(true);
   const list = asc ? episodes : [...episodes].reverse();
+  /* 多选下载：勾选多集后逐集排队下载（每集内部已是多分片并发） */
+  const [selecting, setSelecting] = useState(false);
+  const [selected, setSelected] = useState<Set<number>>(new Set());
+  const [queue, setQueue] = useState<{ cur: number; total: number; ep: number; pct: number } | null>(null);
+  const toggle = (ep: number) => setSelected((prev) => {
+    const next = new Set(prev);
+    if (next.has(ep)) next.delete(ep); else next.add(ep);
+    return next;
+  });
+  const startBatch = async () => {
+    const eps = [...selected].sort((a, b) => a - b);
+    if (!eps.length || queue) return;
+    setSelecting(false);
+    let ok = 0;
+    const failed: number[] = [];
+    const { listen } = await import("@tauri-apps/api/event");
+    const un = await listen<{ done: number; total: number; bytes: number }>("download-progress", (e) => {
+      if (e.payload.total > 0) {
+        setQueue((q) => (q ? { ...q, pct: Math.round((e.payload.done / e.payload.total) * 100) } : q));
+      }
+    });
+    try {
+      for (let i = 0; i < eps.length; i++) {
+        setQueue({ cur: i + 1, total: eps.length, ep: eps[i], pct: 0 });
+        try {
+          const info = await api.play(videoId, eps[i]);
+          if (!info?.video_url) throw new Error("没拿到播放地址");
+          await api.download(info.video_url, `${title || "视频"} 第${eps[i]}集`);
+          ok++;
+        } catch {
+          failed.push(eps[i]);
+        }
+      }
+    } finally {
+      un();
+      setQueue(null);
+      setSelected(new Set());
+    }
+    toast(
+      failed.length ? `批量下载完成：成功 ${ok} 集，失败第 ${failed.join("、")} 集` : `批量下载完成：共 ${ok} 集`,
+      failed.length ? "info" : "ok",
+    );
+  };
   return (
     <div className="flex flex-col h-full">
       {bare ? (
         <div className="shrink-0 flex items-center gap-2 px-4 pb-2">
           <span className="text-[10.5px] text-mut">共 {episodes.length} 集</span>
-          <button onClick={() => setAsc((v) => !v)} className="ml-auto text-[11px] text-primary pressable">{asc ? "倒序" : "正序"}</button>
+          <button onClick={() => { setSelecting((v) => !v); setSelected(new Set()); }} disabled={!!queue}
+            className="ml-auto flex items-center gap-1 text-[11px] text-primary pressable disabled:opacity-40">
+            <IDownload size={13} />{selecting ? "取消多选" : "多选下载"}
+          </button>
+          <button onClick={() => setAsc((v) => !v)} className="text-[11px] text-primary pressable">{asc ? "倒序" : "正序"}</button>
         </div>
       ) : (
         <div className="shrink-0 flex items-center gap-2 px-4 h-12">
           <span className="text-[13.5px] font-bold text-on">选集</span>
           <span className="text-[10.5px] text-mut">共 {episodes.length} 集</span>
-          <button onClick={() => setAsc((v) => !v)} className="ml-auto text-[11px] text-primary pressable">{asc ? "倒序" : "正序"}</button>
+          <button onClick={() => { setSelecting((v) => !v); setSelected(new Set()); }} disabled={!!queue}
+            className="ml-auto flex items-center gap-1 text-[11px] text-primary pressable disabled:opacity-40">
+            <IDownload size={13} />{selecting ? "取消多选" : "多选下载"}
+          </button>
+          <button onClick={() => setAsc((v) => !v)} className="text-[11px] text-primary pressable">{asc ? "倒序" : "正序"}</button>
           <button onClick={onClose} aria-label="关闭" className="w-7 h-7 rounded-full bg-s3 flex items-center justify-center text-mut pressable">
             <IClose size={13} />
           </button>
@@ -33,16 +85,44 @@ export function EpisodesPanel({ videoId, episodes, current, onPick, onClose, bar
       )}
       <div className="flex-1 scroll-y px-4 pb-4">
         <div className="grid grid-cols-4 gap-2">
-          {list.map((e) => (
-            <button key={e.ep_num} onClick={() => onPick(e.ep_num)}
-              className={`h-10 rounded-(--r-sm) text-[12px] font-semibold pressable ${e.ep_num === current ? "bg-primary text-on-primary" : "bg-s3 text-on/80"}`}>
-              {e.ep_num}
-            </button>
-          ))}
+          {list.map((e) => {
+            const picked = selecting && selected.has(e.ep_num);
+            return (
+              <button key={e.ep_num} onClick={() => (selecting ? toggle(e.ep_num) : onPick(e.ep_num))}
+                className={`relative h-10 rounded-(--r-sm) text-[12px] font-semibold pressable ${picked ? "bg-primary text-on-primary" : e.ep_num === current && !selecting ? "bg-primary text-on-primary" : "bg-s3 text-on/80"}`}>
+                {e.ep_num}
+                {picked && <ICheck size={12} className="absolute top-1 right-1" />}
+              </button>
+            );
+          })}
         </div>
         {!episodes.length && <div className="text-center text-[11.5px] text-dim py-8">暂无剧集</div>}
       </div>
-      {!bare && <div className="shrink-0 px-4 py-2.5 text-[10.5px] text-dim bg-s2/60">剧集 ID {videoId} · 点选即切换播放</div>}
+      {queue ? (
+        <div className="shrink-0 px-4 py-3 bg-s2/60">
+          <div className="flex items-center justify-between text-[11.5px] text-on/85">
+            <span>正在下载第 {queue.ep} 集（{queue.cur}/{queue.total}）</span>
+            <span>{queue.pct}%</span>
+          </div>
+          <div className="mt-2 h-1.5 rounded-full bg-s3 overflow-hidden">
+            <div className="h-full bg-primary transition-all" style={{ width: `${Math.round(((queue.cur - 1) + queue.pct / 100) / queue.total * 100)}%` }} />
+          </div>
+        </div>
+      ) : selecting ? (
+        <div className="shrink-0 flex items-center gap-2 px-4 py-3 bg-s2/60">
+          <button onClick={() => setSelected(selected.size === episodes.length ? new Set() : new Set(episodes.map((e) => e.ep_num)))}
+            className="h-9 px-3.5 rounded-(--r-ctl) bg-s3 text-[12px] font-semibold text-on/85 pressable">
+            {selected.size === episodes.length && episodes.length ? "清空" : "全选"}
+          </button>
+          <span className="text-[11px] text-mut">已选 {selected.size} 集</span>
+          <button onClick={startBatch} disabled={!selected.size}
+            className="ml-auto h-9 px-4 rounded-(--r-ctl) bg-primary text-on-primary text-[12px] font-bold pressable disabled:opacity-40">
+            开始下载{selected.size ? `（${selected.size}）` : ""}
+          </button>
+        </div>
+      ) : !bare ? (
+        <div className="shrink-0 px-4 py-2.5 text-[10.5px] text-dim bg-s2/60">剧集 ID {videoId} · 点选即切换播放</div>
+      ) : null}
     </div>
   );
 }
