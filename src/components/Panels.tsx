@@ -30,15 +30,9 @@ export function EpisodesPanel({ videoId, title = "", episodes, current, onPick, 
     setSelecting(false);
     let ok = 0;
     const failed: number[] = [];
-    const { listen } = await import("@tauri-apps/api/event");
-    const un = await listen<{ done: number; total: number; bytes: number }>("download-progress", (e) => {
-      if (e.payload.total > 0) {
-        setQueue((q) => (q ? { ...q, pct: Math.round((e.payload.done / e.payload.total) * 100) } : q));
-      }
-    });
     try {
       for (let i = 0; i < eps.length; i++) {
-        setQueue({ cur: i + 1, total: eps.length, ep: eps[i], pct: 0 });
+        setQueue({ cur: i + 1, total: eps.length, ep: eps[i], pct: Math.round(((i) / eps.length) * 100) });
         try {
           const info = await api.play(videoId, eps[i]);
           if (!info?.video_url) throw new Error("没拿到播放地址");
@@ -49,12 +43,11 @@ export function EpisodesPanel({ videoId, title = "", episodes, current, onPick, 
         }
       }
     } finally {
-      un();
       setQueue(null);
       setSelected(new Set());
     }
     toast(
-      failed.length ? `批量下载完成：成功 ${ok} 集，失败第 ${failed.join("、")} 集` : `批量下载完成：共 ${ok} 集`,
+      failed.length ? `已加入队列 ${ok} 集，失败第 ${failed.join("、")} 集，可在下载中心查看` : `已加入下载队列共 ${ok} 集，可在「我的 → 下载中心」查看`,
       failed.length ? "info" : "ok",
     );
   };
@@ -101,7 +94,7 @@ export function EpisodesPanel({ videoId, title = "", episodes, current, onPick, 
       {queue ? (
         <div className="shrink-0 px-4 py-3 bg-s2/60">
           <div className="flex items-center justify-between text-[11.5px] text-on/85">
-            <span>正在下载第 {queue.ep} 集（{queue.cur}/{queue.total}）</span>
+            <span>正在加入队列第 {queue.ep} 集（{queue.cur}/{queue.total}）</span>
             <span>{queue.pct}%</span>
           </div>
           <div className="mt-2 h-1.5 rounded-full bg-s3 overflow-hidden">

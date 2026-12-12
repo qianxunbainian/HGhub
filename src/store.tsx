@@ -28,7 +28,8 @@ export type Page =
   | { kind: "ranks"; key: string }
   | { kind: "settings"; key: string }
   | { kind: "posts"; key: string }
-  | { kind: "post"; key: string; id: number };
+  | { kind: "post"; key: string; id: number }
+  | { kind: "downloads"; key: string };
 
 export type PageInput =
   | { kind: "feed"; videoIds: number[]; index: number; title: string; source?: string; feedKind?: "video" | "post"; startEp?: number; startTime?: number }
@@ -36,7 +37,8 @@ export type PageInput =
   | { kind: "ranks" }
   | { kind: "settings" }
   | { kind: "posts" }
-  | { kind: "post"; id: number };
+  | { kind: "post"; id: number }
+  | { kind: "downloads" };
 
 export type Toast = { id: number; msg: string; icon?: "ok" | "heart" | "star" | "info" };
 

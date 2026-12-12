@@ -191,27 +191,16 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
   const hasVideo = kind === "video" || !!post?.video_url;
   const articleHtml = kind === "post" && !hasVideo ? (post?.content || "") : "";
 
-  /* 下载当前集：Rust 层拉分片解密合并，进度事件回推 */
-  const [dl, setDl] = useState<{ pct: number } | null>(null);
-  const onDownload = async () => {
-    if (dl) { toast("正在下载中", "info"); return; }
+  /* 下载当前集：入下载中心队列（限 2 并发，可暂停/续传），进度在下载中心看 */
+    const onDownload = async () => {
     const url = kind === "post" ? (post?.video_url || "") : playUrl;
     if (!url) { toast("播放地址还没拿到，稍等再试", "info"); return; }
     const name = `${meta.title || "视频"}${kind === "video" ? ` 第${curEp}集` : ""}`;
-    setDl({ pct: 0 });
-    toast("开始下载", "ok");
-    const { listen } = await import("@tauri-apps/api/event");
-    const un = await listen<{ done: number; total: number; bytes: number }>("download-progress", (e) => {
-      if (e.payload.total > 0) setDl({ pct: Math.round((e.payload.done / e.payload.total) * 100) });
-    });
     try {
-      const r = await api.download(url, name);
-      toast(`下载完成：${r.path}`, "ok");
+      await api.download(url, name);
+      toast("已加入下载队列，可在「我的 → 下载中心」查看", "ok");
     } catch (e) {
-      toast(`下载失败：${(e as Error).message}`, "info");
-    } finally {
-      un();
-      setDl(null);
+      toast(`加入下载失败：${(e as Error).message}`, "info");
     }
   };
 
@@ -1102,7 +1091,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                   </button>
                   <button onClick={onDownload} className="flex flex-col items-center gap-1 pressable" aria-label="下载">
                     <IDownload size={25} className="hg-ink hg-ov-shadow" />
-                    <span className="text-[10.5px] hg-ink-2 hg-ov-shadow">{dl ? `${dl.pct}%` : "下载"}</span>
+                    <span className="text-[10.5px] hg-ink-2 hg-ov-shadow">下载</span>
                   </button>
                 </div>
               )}
@@ -1153,7 +1142,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
 
                 <button onClick={onDownload} className="flex flex-col items-center gap-1 pressable">
                   <IDownload size={25} className="text-white tsh" />
-                  <span className="text-[10.5px] text-white/90">{dl ? `${dl.pct}%` : "下载"}</span>
+                  <span className="text-[10.5px] text-white/90">下载</span>
                 </button>
               </div>
               )}

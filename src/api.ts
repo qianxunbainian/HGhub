@@ -113,13 +113,35 @@ export const api = {
   lineProbe: (urls: string[]) => call<LineProbe[]>("line_probe", { urls }),
   lineAuto: () => call<{ base: string; changed: boolean; tried: number }>("line_auto"),
 
-  /* 视频下载：Rust 层拉 HLS 分片解密合并落盘，进度走 download-progress 事件 */
+  /* 下载中心：任务队列（限 2 并发）+ 分片断点续传，状态走 download-tasks 事件 */
   download: (url: string, title: string) =>
-    call<{ path: string; bytes: number }>("download_video", { url, title }),
+    call<DownloadTask>("download_enqueue", { url, title }),
+  downloadList: () => call<DownloadTask[]>("download_list"),
+  downloadPause: (id: string) => call<void>("download_pause", { id }),
+  downloadResume: (id: string) => call<void>("download_resume", { id }),
+  downloadDelete: (id: string) => call<void>("download_delete", { id }),
+  downloadOpen: (id: string) => call<void>("download_open", { id }),
+  downloadReveal: (id: string) => call<void>("download_reveal", { id }),
 
   /* 更新检查：对比 GitHub Release 的 tag */
   checkUpdate: () => call<UpdateInfo>("check_update"),
   openUrl: (url: string) => call<void>("open_url", { url }),
+};
+
+/* ── 下载中心 ───────────────────────────────────────────── */
+
+export type DownloadTask = {
+  id: string;
+  title: string;
+  url: string;
+  status: "queued" | "downloading" | "paused" | "completed" | "failed";
+  total_segments: number;
+  done_segments: number[];
+  bytes_done: number;
+  path: string;
+  error: string;
+  created_at: number;
+  speed: number;
 };
 
 /* ── 更新检查 ───────────────────────────────────────────── */

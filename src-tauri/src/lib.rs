@@ -61,6 +61,8 @@ pub fn run() {
                 playback_log::bind(&dir);
                 let state: tauri::State<Api> = app.state();
                 state.session.bind(dir);
+                // 下载中心：恢复任务列表（未完成显示已暂停）
+                download::init(app.handle());
             }
             // macOS 主窗口在此创建：先按系统红绿灯尺寸算出居中位置（见 macos_titlebar.rs）
             #[cfg(target_os = "macos")]
@@ -169,7 +171,13 @@ pub fn run() {
             api::api_like,
             api::api_collect,
             api::api_follow,
-            download::download_video,
+            download::download_enqueue,
+            download::download_list,
+            download::download_pause,
+            download::download_resume,
+            download::download_delete,
+            download::download_open,
+            download::download_reveal,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

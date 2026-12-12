@@ -5,8 +5,7 @@ import { APP_VERSION } from "../api";
 import { Avatar } from "./ui";
 import {
   IClose, IGrid, IGridF, IHome, IHomeF, IMinus, IMoon, IRestore, ISearch, ISettings, ISidebar,
-  ISquare, ISun, ITrophy, IUser, IUserF, Logo,
-} from "../icons";
+  ISquare, ISun, ITrophy, IUser, IUserF, Logo, IDownload } from "../icons";
 
 const appWindow = () => getCurrentWindow();
 
@@ -63,8 +62,8 @@ export function DesktopRail({ collapsed }: { collapsed: boolean }) {
   const { tab, setTab, user, setLoginOpen, push, platform, stack } = useStore();
   /* 从侧栏进入的栈页（排行榜 / 设置）接管高亮，否则「我的」会一直亮着，看起来不像独立页面 */
   const top = stack[stack.length - 1];
-  const railPage: "ranks" | "settings" | null =
-    top?.kind === "settings" ? "settings" : top?.kind === "ranks" ? "ranks" : null;
+  const railPage: "ranks" | "settings" | "downloads" | null =
+    top?.kind === "settings" ? "settings" : top?.kind === "ranks" ? "ranks" : top?.kind === "downloads" ? "downloads" : null;
   const onTab = (key: Tab | "search") => !railPage && tab === key;
   const items: { key: Tab; label: string; Icon: typeof IHome; Filled: typeof IHomeF }[] = [
     { key: "home", label: "首页", Icon: IHome, Filled: IHomeF },
@@ -94,6 +93,12 @@ export function DesktopRail({ collapsed }: { collapsed: boolean }) {
             onClick={() => { if (railPage !== "ranks") push({ kind: "ranks" }); }}>
             <span className="win-nav-symbol"><ITrophy size={21} strokeWidth={1.7} /></span>
             <span className="win-nav-copy">排行榜</span>
+          </button>
+          <button className={`win-nav-item ${railPage === "downloads" ? "is-selected" : ""}`}
+            aria-current={railPage === "downloads" ? "page" : undefined}
+            onClick={() => { if (railPage !== "downloads") push({ kind: "downloads" }); }}>
+            <span className="win-nav-symbol"><IDownload size={21} strokeWidth={1.7} /></span>
+            <span className="win-nav-copy">下载中心</span>
           </button>
           <button className={`win-nav-item ${railPage === "settings" ? "is-selected" : ""}`}
             aria-current={railPage === "settings" ? "page" : undefined}
