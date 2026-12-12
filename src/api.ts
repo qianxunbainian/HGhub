@@ -112,6 +112,10 @@ export const api = {
   lineMirrors: () => call<LineMirrors>("line_mirrors"),
   lineProbe: (urls: string[]) => call<LineProbe[]>("line_probe", { urls }),
 
+  /* 视频下载：Rust 层拉 HLS 分片解密合并落盘，进度走 download-progress 事件 */
+  download: (url: string, title: string) =>
+    call<{ path: string; bytes: number }>("download_video", { url, title }),
+
   /* 更新检查：对比 GitHub Release 的 tag */
   checkUpdate: () => call<UpdateInfo>("check_update"),
   openUrl: (url: string) => call<void>("open_url", { url }),

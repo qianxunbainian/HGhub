@@ -10,7 +10,7 @@ import PlaybackLock from "./PlaybackLock";
 import { ArticlePanel, CommentsPanel, EpisodesPanel } from "./Panels";
 import { setBackHandler } from "../back";
 import {
-  IBack, IBoltF, IChevR, IChevronDown, IChevronUp, IClose, ICommentF, ICompress, IExpand, IFileText, IHeart, IHeartF,
+  IBack, IBoltF, IChevR, IChevronDown, IChevronUp, IClose, ICommentF, ICompress, IDownload, IExpand, IFileText, IHeart, IHeartF,
   ILink, IList, ILockF, IPauseF, IPlayF, ISearch, IStar, IStarF, IVol, IVolMute,
 } from "../icons";
 
@@ -190,6 +190,30 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
   const posterUrl = cover(meta.cover, 900);
   const hasVideo = kind === "video" || !!post?.video_url;
   const articleHtml = kind === "post" && !hasVideo ? (post?.content || "") : "";
+
+  /* 下载当前集：Rust 层拉分片解密合并，进度事件回推 */
+  const [dl, setDl] = useState<{ pct: number } | null>(null);
+  const onDownload = async () => {
+    if (dl) { toast("正在下载中", "info"); return; }
+    const url = kind === "post" ? (post?.video_url || "") : playUrl;
+    if (!url) { toast("播放地址还没拿到，稍等再试", "info"); return; }
+    const name = `${meta.title || "视频"}${kind === "video" ? ` 第${curEp}集` : ""}`;
+    setDl({ pct: 0 });
+    toast("开始下载", "ok");
+    const { listen } = await import("@tauri-apps/api/event");
+    const un = await listen<{ done: number; total: number; bytes: number }>("download-progress", (e) => {
+      if (e.payload.total > 0) setDl({ pct: Math.round((e.payload.done / e.payload.total) * 100) });
+    });
+    try {
+      const r = await api.download(url, name);
+      toast(`下载完成：${r.path}`, "ok");
+    } catch (e) {
+      toast(`下载失败：${(e as Error).message}`, "info");
+    } finally {
+      un();
+      setDl(null);
+    }
+  };
 
   /* 分享：复制播放链接 */
   const shareLink = () => {
@@ -1076,6 +1100,10 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                     <ILink size={25} className="hg-ink hg-ov-shadow" />
                     <span className="text-[10.5px] hg-ink-2 hg-ov-shadow">分享</span>
                   </button>
+                  <button onClick={onDownload} className="flex flex-col items-center gap-1 pressable" aria-label="下载">
+                    <IDownload size={25} className="hg-ink hg-ov-shadow" />
+                    <span className="text-[10.5px] hg-ink-2 hg-ov-shadow">{dl ? `${dl.pct}%` : "下载"}</span>
+                  </button>
                 </div>
               )}
 
@@ -1121,6 +1149,11 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                 <button onClick={shareLink} className="flex flex-col items-center gap-1 pressable">
                   <ILink size={25} className="text-white tsh" />
                   <span className="text-[10.5px] text-white/90">分享</span>
+                </button>
+
+                <button onClick={onDownload} className="flex flex-col items-center gap-1 pressable">
+                  <IDownload size={25} className="text-white tsh" />
+                  <span className="text-[10.5px] text-white/90">{dl ? `${dl.pct}%` : "下载"}</span>
                 </button>
               </div>
               )}
