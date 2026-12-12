@@ -279,3 +279,51 @@ var foreverUrls = [
         );
     }
 }
+
+/// 自动选线：逐条用真实业务接口探测（探首页会漏掉「首页通、接口 404」的坏线路），
+/// 切到第一条可用线路并落盘。候选顺序：当前线路 → 固定线路 → 镜像线路（前 24 条）。
+/// 返回 { base, changed, tried }；全不可用时 Err。
+pub async fn auto() -> Result<Value, String> {
+    crate::net::refresh_client();
+    let current = crate::net::base();
+    let mut candidates: Vec<String> = vec![current.clone()];
+    for (_, url) in FIXED {
+        if !candidates.iter().any(|c| c == url) {
+            candidates.push(url.to_string());
+        }
+    }
+    if let Ok(m) = mirrors().await {
+        if let Some(items) = m.get("items").and_then(|v| v.as_array()) {
+            for it in items.iter().take(24) {
+                if let Some(u) = it.get("url").and_then(|v| v.as_str()) {
+                    if !candidates.iter().any(|c| c == u) {
+                        candidates.push(u.to_string());
+                    }
+                }
+            }
+        }
+    }
+    let mut tried = 0usize;
+    for chunk in candidates.chunks(6) {
+        let mut handles = Vec::new();
+        for u in chunk {
+            let u = u.clone();
+            handles.push(tokio::spawn(async move {
+                let ok = crate::net::edge(&u, "GET", "/api/videos?page=1&size=1", None, None)
+                    .await
+                    .is_ok();
+                (u, ok)
+            }));
+        }
+        // 按候选顺序取第一条可用，保证优先级
+        for h in handles {
+            tried += 1;
+            if let Ok((u, true)) = h.await {
+                let changed = u != current;
+                let next = crate::net::set_base(&u)?;
+                return Ok(json!({ "base": next, "changed": changed, "tried": tried }));
+            }
+        }
+    }
+    Err(format!("已检测 {} 条线路，均不可用，请检查网络/代理", candidates.len()))
+}

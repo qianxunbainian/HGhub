@@ -52,7 +52,7 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
     logLine(`[api] ${cmd} → ${msg}`);
     const status = /^HTTP (\d{3})\b/.exec(msg)?.[1];
     if (status) {
-      throw new Error(`服务器请求失败（HTTP ${status}），请稍后重试或在设置中切换线路`);
+      throw new Error(`服务器请求失败（HTTP ${status}），正在自动检测线路`);
     }
     throw new Error(msg.length > 140 ? `${msg.slice(0, 140)}…` : msg);
   }
@@ -111,6 +111,7 @@ export const api = {
   lineSet: (url: string) => call<string>("line_set", { url }),
   lineMirrors: () => call<LineMirrors>("line_mirrors"),
   lineProbe: (urls: string[]) => call<LineProbe[]>("line_probe", { urls }),
+  lineAuto: () => call<{ base: string; changed: boolean; tried: number }>("line_auto"),
 
   /* 视频下载：Rust 层拉 HLS 分片解密合并落盘，进度走 download-progress 事件 */
   download: (url: string, title: string) =>

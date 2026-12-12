@@ -92,6 +92,17 @@ pub async fn line_probe(urls: Vec<String>) -> Result<Value, String> {
     Ok(crate::lines::probe(urls).await)
 }
 
+/// 自动选线：首页加载失败时前端调用，逐条检测并切到第一条可用线路。
+#[tauri::command]
+pub async fn line_auto(state: State<'_, Api>) -> Result<Value, String> {
+    let previous = base();
+    let result = crate::lines::auto().await?;
+    if result.get("base").and_then(|v| v.as_str()) != Some(previous.as_str()) {
+        state.session.clear();
+    }
+    Ok(result)
+}
+
 /* ───────────────────────── 更新检查 ───────────────────────── */
 
 const REPO: &str = "Minireel/HGhub";

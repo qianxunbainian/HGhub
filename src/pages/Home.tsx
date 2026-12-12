@@ -15,13 +15,25 @@ export default function Home({ active, bottomInset }: { active: boolean; bottomI
   const [error, setError] = useState("");
   const loadingRef = useRef(false);
 
+  const autoTriedRef = useRef(false);
   const load = useCallback(async (p: number) => {
     if (loadingRef.current || done) return;
     loadingRef.current = true;
     setLoading(true);
     setError("");
     try {
-      const res = await api.feed(p, 10);
+      let res;
+      try {
+        res = await api.feed(p, 10);
+      } catch (e) {
+        // 首页加载失败：自动逐条检测线路并切换到可用线路后重试一次，不用用户手动换
+        if (p !== 1 || autoTriedRef.current) throw e;
+        autoTriedRef.current = true;
+        toast("线路异常，正在自动检测切换…", "info");
+        const r = await api.lineAuto();
+        toast(r.changed ? "已自动切换到可用线路" : "线路正常，正在重试", "ok");
+        res = await api.feed(p, 10);
+      }
       const list = res?.items || [];
       setItems((prev) => {
         const seen = new Set(prev.map((x) => x.id));
